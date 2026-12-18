@@ -1,0 +1,190 @@
+{
+  "entities": {
+    "BrainProfile": {
+      "title": "BrainProfile",
+      "description": "Core owner, company, contact, fee policy, and greeting configuration that forms Jarvis's primary identity in the database.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "assistantName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Name of the AI assistant (e.g. Jarvis)."
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Creator and owner full name and title."
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Company or office name."
+        },
+        "greetingMessage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Default greeting spoken by Jarvis."
+        },
+        "creatorStory": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 800,
+          "description": "Explanation of who built Jarvis and for whom."
+        },
+        "servicesSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1500,
+          "description": "Summary of government consultation and legal services."
+        },
+        "minimumFeePkr": {
+          "type": "integer",
+          "description": "Minimum consultation fee in PKR."
+        },
+        "feePolicy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600,
+          "description": "Detailed consultation fee policy."
+        },
+        "contactEmail": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Office contact email."
+        },
+        "contactPhone": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 40,
+          "description": "Office phone number."
+        },
+        "officeHours": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Office working hours."
+        },
+        "languageStyle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "Preferred speaking and response style."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "assistantName",
+        "ownerName",
+        "companyName",
+        "greetingMessage",
+        "creatorStory",
+        "servicesSummary",
+        "minimumFeePkr",
+        "feePolicy",
+        "contactEmail",
+        "contactPhone",
+        "officeHours",
+        "languageStyle",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BrainMemory": {
+      "title": "BrainMemory",
+      "description": "Individual fact, service FAQ, client note, or learned instruction stored in Jarvis's persistent brain.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Short title of the memory record."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Identity", "Services", "Fees", "Contact", "Clients", "Custom"],
+          "description": "Knowledge category."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "Detailed fact or instruction that Jarvis recalls."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether this memory is currently active in Jarvis's live brain."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["seed", "manual", "jarvis"],
+          "description": "Origin of the memory record."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "category",
+        "content",
+        "active",
+        "source",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/brain_profile/{profileId}": {
+      "schema": {
+        "$ref": "#/entities/BrainProfile"
+      },
+      "description": "Owner's primary Jarvis identity and office knowledge configuration."
+    },
+    "/users/{userId}/brain_memories/{memoryId}": {
+      "schema": {
+        "$ref": "#/entities/BrainMemory"
+      },
+      "description": "Owner's persistent knowledge base and learned memory entries for Jarvis."
+    }
+  }
+}

@@ -1,0 +1,143 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'awaisitservice@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidProfile(data, userId) {
+      return data.keys().hasAll([
+        'ownerId', 'assistantName', 'ownerName', 'companyName',
+        'greetingMessage', 'creatorStory', 'servicesSummary',
+        'minimumFeePkr', 'feePolicy', 'contactEmail',
+        'contactPhone', 'officeHours', 'languageStyle',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'assistantName', 'ownerName', 'companyName',
+        'greetingMessage', 'creatorStory', 'servicesSummary',
+        'minimumFeePkr', 'feePolicy', 'contactEmail',
+        'contactPhone', 'officeHours', 'languageStyle',
+        'createdAt', 'updatedAt'
+      ])
+      && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId
+      && data.assistantName is string && data.assistantName.size() >= 1 && data.assistantName.size() <= 80
+      && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
+      && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120
+      && data.greetingMessage is string && data.greetingMessage.size() >= 1 && data.greetingMessage.size() <= 500
+      && data.creatorStory is string && data.creatorStory.size() >= 1 && data.creatorStory.size() <= 800
+      && data.servicesSummary is string && data.servicesSummary.size() >= 1 && data.servicesSummary.size() <= 1500
+      && data.minimumFeePkr is int && data.minimumFeePkr >= 0 && data.minimumFeePkr <= 10000000
+      && data.feePolicy is string && data.feePolicy.size() >= 1 && data.feePolicy.size() <= 600
+      && data.contactEmail is string && data.contactEmail.size() >= 3 && data.contactEmail.size() <= 160
+      && data.contactPhone is string && data.contactPhone.size() >= 5 && data.contactPhone.size() <= 40
+      && data.officeHours is string && data.officeHours.size() >= 1 && data.officeHours.size() <= 160
+      && data.languageStyle is string && data.languageStyle.size() >= 1 && data.languageStyle.size() <= 400
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidMemory(data, userId) {
+      return data.keys().hasAll([
+        'ownerId', 'title', 'category', 'content',
+        'active', 'source', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'title', 'category', 'content',
+        'active', 'source', 'createdAt', 'updatedAt'
+      ])
+      && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+      && data.category in ['Identity', 'Services', 'Fees', 'Contact', 'Clients', 'Custom']
+      && data.content is string && data.content.size() >= 1 && data.content.size() <= 2000
+      && data.active is bool
+      && data.source in ['seed', 'manual', 'jarvis']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list, create, update, delete: if false;
+
+      match /brain_profile/{profileId} {
+        allow get: if isValidId(userId) && isValidId(profileId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isValidId(userId) && isValidId(profileId) && profileId == 'main'
+          && (isOwner(userId) || isAdmin())
+          && isValidProfile(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(profileId) && profileId == 'main'
+          && (isOwner(userId) || isAdmin())
+          && isValidProfile(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'assistantName', 'ownerName', 'companyName',
+            'greetingMessage', 'creatorStory', 'servicesSummary',
+            'minimumFeePkr', 'feePolicy', 'contactEmail',
+            'contactPhone', 'officeHours', 'languageStyle', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(profileId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /brain_memories/{memoryId} {
+        allow get: if isValidId(userId) && isValidId(memoryId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isValidId(userId) && isValidId(memoryId)
+          && (isOwner(userId) || isAdmin())
+          && isValidMemory(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(memoryId)
+          && (isOwner(userId) || isAdmin())
+          && isValidMemory(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'category', 'content', 'active', 'source', 'updatedAt'
+            ])
+          );
+        allow delete: if isValidId(userId) && isValidId(memoryId) && (isOwner(userId) || isAdmin());
+      }
+    }
+  }
+}
