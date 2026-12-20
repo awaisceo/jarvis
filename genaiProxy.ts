@@ -253,6 +253,10 @@ async function createNdjsonStream(url: string, body: any) {
 }
 
 function getLiveWsUrl(): string {
+  const custom = (import.meta as any)?.env?.VITE_LIVE_WS_URL;
+  if (typeof custom === "string" && custom.trim()) {
+    return custom.trim();
+  }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${window.location.host}/api/live-ws`;
 }
@@ -406,7 +410,11 @@ export class GoogleGenAI {
           }
         };
 
-        ws.onerror = (err) => {
+        ws.onerror = (ev) => {
+          const err =
+            ev instanceof Error
+              ? ev
+              : new Error("Live voice WebSocket connection failed.");
           if (!resolved) {
             resolved = true;
             reject(err);

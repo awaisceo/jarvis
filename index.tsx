@@ -15,8 +15,19 @@ import { customElement, state } from 'lit/decorators.js';
 import { createBlob, decode, decodeAudioData } from './utils';
 import { brainStore, type BrainState } from './src/lib/brainStore';
 import { executeBrainToolCall, LIVE_BRAIN_TOOLS } from './src/lib/brainTools';
+import {
+  appendChatHistory,
+  canPerformAction,
+  loadChatHistory,
+  loadLockState,
+  saveChatHistory,
+  saveLockState,
+  type AvatarVoiceState,
+  type CompanionAction,
+} from './src/lib/companionLogic';
 import './visual-3d';
 import './src/components/brain-drawer';
+import './src/components/lock-modal';
 import type { ChatMessage, DrawerTab } from './src/components/brain-drawer';
 
 @customElement('gdm-live-audio')
@@ -29,9 +40,14 @@ export class GdmLiveAudio extends LitElement {
   @state() private drawerOpen = false;
   @state() private drawerTab: DrawerTab = 'memories';
   @state() private dockCollapsed = false;
-  @state() private chatMessages: ChatMessage[] = [];
+  @state() private chatMessages: ChatMessage[] = loadChatHistory();
   @state() private liveTranscript = '';
   @state() private authBusy = false;
+  @state() private voiceMode: 'live' | 'serverless' = 'live';
+  @state() private processingVoiceTurn = false;
+  @state() private isSpeaking = false;
+  @state() private isLocked = loadLockState();
+  @state() private lockModalOpen = false;
 
   private client: GoogleGenAI | null = null;
   private session: Session | null = null;
@@ -47,6 +63,9 @@ export class GdmLiveAudio extends LitElement {
   private mediaStream: MediaStream | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private scriptProcessorNode: ScriptProcessorNode | null = null;
+  private mediaRecorder: MediaRecorder | null = null;
+  private recordedChunks: BlobPart[] = [];
+  private recordedMimeType = 'audio/webm';
   private sources = new Set<AudioBufferSourceNode>();
 
   static styles = css`
@@ -155,6 +174,39 @@ export class GdmLiveAudio extends LitElement {
     .auth-btn:disabled {
       opacity: 0.6;
       cursor: not-allowed;
+    }
+
+    .lock-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 40px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.06);
+      color: #e2e8f0;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 150ms ease, border-color 150ms ease;
+    }
+
+    .lock-btn:hover {
+      background: rgba(255, 255, 255, 0.12);
+    }
+
+    .lock-btn.locked {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.14);
+      color: #fde68a;
+    }
+
+    .lock-btn.locked:hover {
+      background: rgba(245, 158, 11, 0.24);
     }
 
     .hero-caption {
@@ -336,20 +388,39 @@ export class GdmLiveAudio extends LitElement {
 
     @media (max-width: 768px) {
       .topbar {
-        padding: 12px 14px;
-        gap: 12px;
+        flex-wrap: wrap;
+        padding: 10px 14px;
+        gap: 8px 12px;
+      }
+
+      .brand {
+        font-size: 14px;
       }
 
       .nav-links {
         display: none;
       }
 
+      .auth-zone {
+        gap: 8px;
+        margin-left: auto;
+      }
+
       .auth-user {
         display: none;
       }
 
+      .auth-btn,
+      .lock-btn {
+        min-height: 36px;
+        padding: 6px 10px;
+        font-size: 12px;
+      }
+
       .dock {
         flex-wrap: wrap;
+        justify-content: center;
+        width: min(366px, calc(100vw - 24px));
         padding: 8px 10px;
         gap: 8px;
       }
@@ -361,7 +432,14 @@ export class GdmLiveAudio extends LitElement {
       }
 
       .hero-caption {
-        top: 72px;
+        top: 104px;
+      }
+
+      .transcript-box,
+      .error-banner {
+        bottom: 158px;
+        font-size: 13px;
+        padding: 8px 12px;
       }
     }
   `;
@@ -505,10 +583,12 @@ export class GdmLiveAudio extends LitElement {
         source.connect(this.outputNode);
         source.addEventListener('ended', () => {
           this.sources.delete(source);
+          this.isSpeaking = this.sources.size > 0;
         });
         source.start(this.nextStartTime);
         this.nextStartTime += audioBuffer.duration;
         this.sources.add(source);
+        this.isSpeaking = true;
       }
     }
 
@@ -550,19 +630,86 @@ export class GdmLiveAudio extends LitElement {
         this.sources.delete(source);
       }
       this.nextStartTime = 0;
+      this.isSpeaking = false;
     }
   }
 
+  private async checkRuntimeHealth(): Promise<{
+    hasKey: boolean;
+    supportsLiveWs: boolean;
+  } | null> {
+    try {
+      const res = await fetch('/api/health');
+      if (!res.ok) return null;
+      const data = await res.json();
+      return {
+        hasKey: Boolean(data?.hasKey),
+        supportsLiveWs: data?.supportsLiveWs !== false,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async safeJsonFetch(url: string, body: unknown): Promise<any> {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const raw = await res.text();
+    let data: any = {};
+    try {
+      data = raw ? JSON.parse(raw) : {};
+    } catch {
+      data = {};
+    }
+    if (!res.ok) {
+      throw new Error(
+        data?.error ||
+          `Server returned HTTP ${res.status}. Verify /api routes and GEMINI_API_KEY.`,
+      );
+    }
+    return data;
+  }
+
   private async startRecording() {
-    if (this.isRecording) return;
+    if (this.isRecording || this.processingVoiceTurn) return;
 
     this.error = '';
     await this.inputAudioContext?.resume();
     await this.outputAudioContext?.resume();
 
-    const connected = await this.ensureLiveSession();
-    if (!connected || !this.inputAudioContext) return;
+    const health = await this.checkRuntimeHealth();
+    if (health && !health.hasKey) {
+      this.error =
+        'GEMINI_API_KEY is missing on the server. Add GEMINI_API_KEY in Vercel Environment Variables (or Settings > Secrets) and redeploy.';
+      return;
+    }
 
+    const customWs = Boolean((import.meta as any)?.env?.VITE_LIVE_WS_URL);
+    const shouldTryLiveWs = customWs || health?.supportsLiveWs !== false;
+
+    if (shouldTryLiveWs) {
+      const connected = await this.ensureLiveSession();
+      if (connected && this.inputAudioContext) {
+        this.voiceMode = 'live';
+        await this.beginLiveMicStream();
+        return;
+      }
+      if (!health?.hasKey) {
+        return;
+      }
+      // WebSocket failed while HTTP backend has a key (e.g., serverless host): fall back to HTTP voice turn.
+      this.error = '';
+    }
+
+    this.voiceMode = 'serverless';
+    await this.beginServerlessVoiceRecording();
+  }
+
+  private async beginLiveMicStream() {
+    if (!this.inputAudioContext) return;
     this.status = 'Requesting microphone access...';
 
     try {
@@ -603,7 +750,190 @@ export class GdmLiveAudio extends LitElement {
     }
   }
 
-  private stopRecording() {
+  private async beginServerlessVoiceRecording() {
+    this.status = 'Requesting microphone access...';
+
+    try {
+      this.mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: false,
+      });
+
+      if (this.inputAudioContext) {
+        this.sourceNode = this.inputAudioContext.createMediaStreamSource(
+          this.mediaStream,
+        );
+        this.sourceNode.connect(this.inputNode);
+      }
+
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+      ];
+      const supported = preferredTypes.find(
+        (t) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(t),
+      );
+      this.recordedMimeType = supported || 'audio/webm';
+      this.recordedChunks = [];
+
+      const recorder = supported
+        ? new MediaRecorder(this.mediaStream, { mimeType: supported })
+        : new MediaRecorder(this.mediaStream);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          this.recordedChunks.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const blob = new Blob(this.recordedChunks, {
+          type: recorder.mimeType || this.recordedMimeType,
+        });
+        this.recordedChunks = [];
+        if (blob.size > 0) {
+          void this.processServerlessVoiceTurn(
+            blob,
+            recorder.mimeType || this.recordedMimeType,
+          );
+        }
+      };
+
+      this.mediaRecorder = recorder;
+      recorder.start();
+      this.isRecording = true;
+      this.status = 'Listening — speak now, then tap Send Voice.';
+    } catch (err) {
+      this.error =
+        err instanceof Error
+          ? `Microphone error: ${err.message}`
+          : 'Microphone permission denied.';
+      this.cleanupMicStream();
+    }
+  }
+
+  private async processServerlessVoiceTurn(blob: Blob, mimeType: string) {
+    this.processingVoiceTurn = true;
+    this.error = '';
+    this.status = 'Understanding your voice...';
+
+    try {
+      const arrayBuf = await blob.arrayBuffer();
+      const bytes = new Uint8Array(arrayBuf);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      const audioBase64 = btoa(binary);
+
+      const trData = await this.safeJsonFetch('/api/jarvis-transcribe', {
+        audioBase64,
+        mimeType,
+      });
+      const spokenText = String(trData?.text || '').trim();
+      if (!spokenText) {
+        this.status = 'Could not hear clearly. Please speak again.';
+        return;
+      }
+
+      this.liveTranscript = `You: ${spokenText}`;
+      this.appendChat({ role: 'user', text: spokenText });
+      this.status = 'Thinking...';
+
+      const currentSnapshot = brainStore.getSnapshot();
+      const firstData = await this.safeJsonFetch('/api/jarvis-chat', {
+        systemInstruction: currentSnapshot.systemPrompt,
+        input: spokenText,
+      });
+
+      let replyText = String(firstData?.outputText || '').trim();
+
+      if (
+        Array.isArray(firstData?.functionCalls) &&
+        firstData.functionCalls.length > 0
+      ) {
+        const resultSteps = [];
+        for (const call of firstData.functionCalls) {
+          const outcome = await executeBrainToolCall(
+            call.name,
+            call.arguments || {},
+          );
+          this.appendChat({ role: 'system', text: outcome.summary });
+          resultSteps.push({
+            type: 'function_result',
+            call_id: call.id,
+            name: call.name,
+            result: JSON.stringify(outcome),
+          });
+        }
+        const refreshed = brainStore.getSnapshot();
+        const followData = await this.safeJsonFetch('/api/jarvis-chat', {
+          systemInstruction: refreshed.systemPrompt,
+          input: [
+            {
+              type: 'user_input',
+              content: [{ type: 'text', text: spokenText }],
+            },
+            ...(firstData.steps || []),
+            ...resultSteps,
+          ],
+        });
+        replyText = String(followData?.outputText || 'Updated in database.').trim();
+      }
+
+      if (!replyText) {
+        replyText = currentSnapshot.profile.greetingMessage;
+      }
+
+      this.liveTranscript = `${currentSnapshot.profile.assistantName}: ${replyText}`;
+      this.appendChat({ role: 'assistant', text: replyText });
+      this.status = 'Speaking...';
+
+      const ttsData = await this.safeJsonFetch('/api/jarvis-tts', {
+        text: replyText,
+      });
+      if (ttsData?.audioBase64 && this.outputAudioContext) {
+        await this.outputAudioContext.resume();
+        const wavBytes = decode(ttsData.audioBase64);
+        const wavArrayBuffer = wavBytes.buffer.slice(
+          wavBytes.byteOffset,
+          wavBytes.byteOffset + wavBytes.byteLength,
+        );
+        const decoded = await this.outputAudioContext.decodeAudioData(wavArrayBuffer);
+        const src = this.outputAudioContext.createBufferSource();
+        src.buffer = decoded;
+        src.connect(this.outputNode);
+        src.addEventListener('ended', () => {
+          this.sources.delete(src);
+          this.isSpeaking = this.sources.size > 0;
+          if (this.sources.size === 0 && !this.isRecording) {
+            this.status = 'Tap Start Voice to speak again.';
+          }
+        });
+        this.nextStartTime = Math.max(
+          this.nextStartTime,
+          this.outputAudioContext.currentTime,
+        );
+        src.start(this.nextStartTime);
+        this.nextStartTime += decoded.duration;
+        this.sources.add(src);
+        this.isSpeaking = true;
+      } else {
+        this.status = 'Tap Start Voice to speak again.';
+      }
+    } catch (err) {
+      this.error =
+        err instanceof Error
+          ? err.message
+          : 'Could not complete Jarvis voice turn.';
+      this.status = '';
+    } finally {
+      this.processingVoiceTurn = false;
+    }
+  }
+
+  private cleanupMicStream() {
     this.isRecording = false;
 
     if (this.scriptProcessorNode && this.sourceNode) {
@@ -620,9 +950,26 @@ export class GdmLiveAudio extends LitElement {
       this.mediaStream.getTracks().forEach((track) => track.stop());
       this.mediaStream = null;
     }
+  }
+
+  private stopRecording() {
+    if (
+      this.voiceMode === 'serverless' &&
+      this.mediaRecorder &&
+      this.mediaRecorder.state !== 'inactive'
+    ) {
+      try {
+        this.mediaRecorder.stop();
+      } catch {}
+      this.mediaRecorder = null;
+    }
+    this.cleanupMicStream();
 
     if (this.status.startsWith('Listening')) {
-      this.status = 'Microphone paused.';
+      this.status =
+        this.voiceMode === 'serverless'
+          ? 'Processing voice...'
+          : 'Microphone paused.';
     }
   }
 
@@ -631,14 +978,49 @@ export class GdmLiveAudio extends LitElement {
     try {
       this.session?.close();
     } catch {}
+    for (const source of this.sources.values()) {
+      try {
+        source.stop();
+      } catch {}
+      this.sources.delete(source);
+    }
     this.session = null;
     this.sessionConnected = false;
+    this.isSpeaking = false;
     this.liveTranscript = '';
     this.error = '';
-    this.status = 'Session reset. Latest database brain loaded.';
+    this.status = 'Session reset. Saved history & brain data kept intact.';
+  }
+
+  private getAvatarState(): AvatarVoiceState {
+    if (this.isSpeaking) return 'speaking';
+    if (this.isConnecting || this.processingVoiceTurn) return 'thinking';
+    if (this.isRecording) return 'listening';
+    return 'idle';
+  }
+
+  private guardAction(action: CompanionAction): boolean {
+    if (canPerformAction(action, this.isLocked)) return true;
+    this.lockModalOpen = true;
+    return false;
+  }
+
+  private lockScreen() {
+    this.isLocked = true;
+    this.drawerOpen = false;
+    saveLockState(true);
+    this.status = 'Controls locked. Start Voice & Reset remain active.';
+  }
+
+  private handleUnlockSuccess() {
+    this.isLocked = false;
+    this.lockModalOpen = false;
+    saveLockState(false);
+    this.status = 'Controls unlocked.';
   }
 
   private openDrawer(tab: DrawerTab) {
+    if (!this.guardAction(tab)) return;
     this.drawerTab = tab;
     this.drawerOpen = true;
   }
@@ -652,10 +1034,13 @@ export class GdmLiveAudio extends LitElement {
         minute: '2-digit',
       }),
     };
-    this.chatMessages = [...this.chatMessages.slice(-40), next];
+    const updated = appendChatHistory(this.chatMessages, next);
+    this.chatMessages = updated;
+    saveChatHistory(updated);
   }
 
   private async handleAuthClick() {
+    if (!this.guardAction('auth')) return;
     if (this.authBusy) return;
     this.authBusy = true;
     this.error = '';
@@ -678,6 +1063,8 @@ export class GdmLiveAudio extends LitElement {
     const memoriesCount = this.brainState.memories.length;
     const user = this.brainState.user;
 
+    const avatarState = this.getAvatarState();
+
     return html`
       <header class="topbar">
         <a
@@ -690,46 +1077,83 @@ export class GdmLiveAudio extends LitElement {
           ${p.assistantName} · ${p.companyName}
         </a>
 
-        <nav class="nav-links" aria-label="Primary navigation">
-          <button
-            type="button"
-            class="nav-link ${!this.drawerOpen ? 'active' : ''}"
-            @click=${() => {
-              this.drawerOpen = false;
-            }}>
-            Orb
-          </button>
-          <button
-            type="button"
-            class="nav-link ${this.drawerOpen && this.drawerTab === 'memories' ? 'active' : ''}"
-            @click=${() => this.openDrawer('memories')}>
-            Memories (${memoriesCount})
-          </button>
-          <button
-            type="button"
-            class="nav-link ${this.drawerOpen && this.drawerTab === 'profile' ? 'active' : ''}"
-            @click=${() => this.openDrawer('profile')}>
-            Owner & Office
-          </button>
-          <button
-            type="button"
-            class="nav-link ${this.drawerOpen && this.drawerTab === 'chat' ? 'active' : ''}"
-            @click=${() => this.openDrawer('chat')}>
-            Ask Jarvis
-          </button>
-        </nav>
+        ${this.isLocked
+          ? ''
+          : html`
+              <nav class="nav-links" aria-label="Primary navigation">
+                <button
+                  type="button"
+                  class="nav-link ${!this.drawerOpen ? 'active' : ''}"
+                  @click=${() => {
+                    this.drawerOpen = false;
+                  }}>
+                  Avatar
+                </button>
+                <button
+                  type="button"
+                  class="nav-link ${this.drawerOpen && this.drawerTab === 'memories' ? 'active' : ''}"
+                  @click=${() => this.openDrawer('memories')}>
+                  Memories (${memoriesCount})
+                </button>
+                <button
+                  type="button"
+                  class="nav-link ${this.drawerOpen && this.drawerTab === 'profile' ? 'active' : ''}"
+                  @click=${() => this.openDrawer('profile')}>
+                  Owner & Office
+                </button>
+                <button
+                  type="button"
+                  class="nav-link ${this.drawerOpen && this.drawerTab === 'chat' ? 'active' : ''}"
+                  @click=${() => this.openDrawer('chat')}>
+                  Ask Jarvis
+                </button>
+              </nav>
+            `}
 
         <div class="auth-zone">
-          ${user
-            ? html`<span class="auth-user">${user.email || user.displayName}</span>`
-            : ''}
-          <button
-            type="button"
-            class="auth-btn"
-            ?disabled=${this.authBusy}
-            @click=${this.handleAuthClick}>
-            ${user ? 'Sign Out' : 'Sign in with Google'}
-          </button>
+          ${this.isLocked
+            ? html`
+                <button
+                  type="button"
+                  id="unlockButton"
+                  class="lock-btn locked"
+                  aria-label="Unlock controls"
+                  @click=${() => {
+                    this.lockModalOpen = true;
+                  }}>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path
+                      d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1v2z"
+                    />
+                  </svg>
+                  Unlock
+                </button>
+              `
+            : html`
+                ${user
+                  ? html`<span class="auth-user">${user.email || user.displayName}</span>`
+                  : ''}
+                <button
+                  type="button"
+                  class="auth-btn"
+                  ?disabled=${this.authBusy}
+                  @click=${this.handleAuthClick}>
+                  ${user ? 'Sign Out' : 'Sign in with Google'}
+                </button>
+                <button
+                  type="button"
+                  id="lockButton"
+                  class="lock-btn"
+                  aria-label="Lock screen"
+                  @click=${this.lockScreen}>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path
+                      d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1v2z"
+                    />
+                  </svg>
+                  Lock
+                </button>
+              `}
         </div>
       </header>
 
@@ -748,7 +1172,9 @@ export class GdmLiveAudio extends LitElement {
 
       <gdm-live-audio-visuals-3d
         .inputNode=${this.inputNode}
-        .outputNode=${this.outputNode}></gdm-live-audio-visuals-3d>
+        .outputNode=${this.outputNode}
+        .avatarState=${avatarState}
+        .assistantName=${p.assistantName}></gdm-live-audio-visuals-3d>
 
       ${this.error
         ? html`<div class="error-banner" role="alert">${this.error}</div>`
@@ -757,24 +1183,31 @@ export class GdmLiveAudio extends LitElement {
           : ''}
 
       <div class="dock-wrapper">
-        <button
-          type="button"
-          class="dock-toggle"
-          aria-expanded=${!this.dockCollapsed}
-          @click=${() => {
-            this.dockCollapsed = !this.dockCollapsed;
-          }}>
-          ${this.dockCollapsed ? 'Show Controls' : 'Hide Controls'}
-        </button>
+        ${this.isLocked
+          ? ''
+          : html`
+              <button
+                type="button"
+                class="dock-toggle"
+                aria-expanded=${!this.dockCollapsed}
+                @click=${() => {
+                  this.dockCollapsed = !this.dockCollapsed;
+                }}>
+                ${this.dockCollapsed ? 'Show Controls' : 'Hide Controls'}
+              </button>
+            `}
 
-        <div class="dock ${this.dockCollapsed ? 'collapsed' : ''}" role="toolbar" aria-label="Jarvis controls">
+        <div
+          class="dock ${!this.isLocked && this.dockCollapsed ? 'collapsed' : ''}"
+          role="toolbar"
+          aria-label="Jarvis controls">
           ${!this.isRecording
             ? html`
                 <button
                   type="button"
                   id="startButton"
                   class="dock-btn primary"
-                  ?disabled=${this.isConnecting}
+                  ?disabled=${this.isConnecting || this.processingVoiceTurn}
                   @click=${this.startRecording}>
                   <svg
                     width="18"
@@ -786,7 +1219,11 @@ export class GdmLiveAudio extends LitElement {
                       d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.91-3c-.49 0-.9.36-.98.85C16.52 14.2 14.47 16 12 16s-4.52-1.8-4.93-4.15c-.08-.49-.49-.85-.98-.85-.61 0-1.09.54-1 1.14.49 3 2.89 5.35 5.91 5.78V20c0 .55.45 1 1 1s1-.45 1-1v-2.08c3.02-.43 5.42-2.78 5.91-5.78.1-.6-.39-1.14-1-1.14z"
                     />
                   </svg>
-                  ${this.isConnecting ? 'Connecting...' : 'Start Voice'}
+                  ${this.isConnecting
+                    ? 'Connecting...'
+                    : this.processingVoiceTurn
+                      ? 'Thinking...'
+                      : 'Start Voice'}
                 </button>
               `
             : html`
@@ -803,7 +1240,7 @@ export class GdmLiveAudio extends LitElement {
                     aria-hidden="true">
                     <rect x="5" y="5" width="14" height="14" rx="2" />
                   </svg>
-                  Stop Voice
+                  ${this.voiceMode === 'serverless' ? 'Send Voice' : 'Stop Voice'}
                 </button>
               `}
 
@@ -819,22 +1256,32 @@ export class GdmLiveAudio extends LitElement {
             type="button"
             id="brainVaultButton"
             class="dock-btn"
+            ?disabled=${this.isLocked}
+            aria-label=${this.isLocked
+              ? 'Brain Vault locked'
+              : `Brain Vault (${memoriesCount})`}
             @click=${() => this.openDrawer('memories')}>
-            Brain Vault (${memoriesCount})
+            ${this.isLocked
+              ? html`<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1v2z"/></svg> Brain Vault`
+              : `Brain Vault (${memoriesCount})`}
           </button>
 
           <button
             type="button"
             id="askJarvisButton"
             class="dock-btn"
+            ?disabled=${this.isLocked}
+            aria-label=${this.isLocked ? 'Ask Jarvis locked' : 'Ask Jarvis'}
             @click=${() => this.openDrawer('chat')}>
-            Ask Jarvis
+            ${this.isLocked
+              ? html`<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1v2z"/></svg> Ask Jarvis`
+              : 'Ask Jarvis'}
           </button>
         </div>
       </div>
 
       <jarvis-brain-drawer
-        .open=${this.drawerOpen}
+        .open=${!this.isLocked && this.drawerOpen}
         .activeTab=${this.drawerTab}
         .brainState=${this.brainState}
         .chatMessages=${this.chatMessages}
@@ -845,8 +1292,19 @@ export class GdmLiveAudio extends LitElement {
           this.drawerTab = e.detail.tab;
         }}
         @append-chat=${(e: CustomEvent<ChatMessage>) => {
-          this.chatMessages = [...this.chatMessages.slice(-40), e.detail];
+          const updated = appendChatHistory(this.chatMessages, e.detail);
+          this.chatMessages = updated;
+          saveChatHistory(updated);
         }}></jarvis-brain-drawer>
+
+      <jarvis-lock-modal
+        .open=${this.lockModalOpen}
+        .assistantName=${p.assistantName}
+        .companyName=${p.companyName}
+        @close-lock=${() => {
+          this.lockModalOpen = false;
+        }}
+        @unlock-success=${this.handleUnlockSuccess}></jarvis-lock-modal>
     `;
   }
 }

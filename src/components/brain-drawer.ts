@@ -88,12 +88,16 @@ export class JarvisBrainDrawer extends LitElement {
       display: flex;
       flex-direction: column;
       transform: translateX(100%);
-      transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
+      visibility: hidden;
+      pointer-events: none;
+      transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1), visibility 200ms;
       box-shadow: -16px 0 48px rgba(0, 0, 0, 0.55);
     }
 
     .panel.open {
       transform: translateX(0);
+      visibility: visible;
+      pointer-events: auto;
     }
 
     .panel-header {
@@ -720,10 +724,7 @@ export class JarvisBrainDrawer extends LitElement {
           input: prompt,
         }),
       });
-      const firstData = await firstRes.json();
-      if (!firstRes.ok) {
-        throw new Error(firstData.error || 'Failed to get response from Jarvis.');
-      }
+      const firstData = await this.parseApiJson(firstRes);
 
       if (
         Array.isArray(firstData.functionCalls) &&
@@ -763,10 +764,7 @@ export class JarvisBrainDrawer extends LitElement {
             ],
           }),
         });
-        const followData = await followRes.json();
-        if (!followRes.ok) {
-          throw new Error(followData.error || 'Failed to complete Jarvis reply.');
-        }
+        const followData = await this.parseApiJson(followRes);
         this.appendChatMessage({
           role: 'assistant',
           text: followData.outputText || 'Updated in database.',
@@ -783,6 +781,23 @@ export class JarvisBrainDrawer extends LitElement {
     } finally {
       this.chatSending = false;
     }
+  }
+
+  private async parseApiJson(res: Response): Promise<any> {
+    const raw = await res.text();
+    let parsed: any = {};
+    try {
+      parsed = raw ? JSON.parse(raw) : {};
+    } catch {
+      parsed = {};
+    }
+    if (!res.ok) {
+      throw new Error(
+        parsed?.error ||
+          `Jarvis server returned HTTP ${res.status}. Check that /api routes and GEMINI_API_KEY are configured.`,
+      );
+    }
+    return parsed;
   }
 
   private renderMemoriesTab() {
@@ -1266,6 +1281,7 @@ export class JarvisBrainDrawer extends LitElement {
         class="panel ${this.open ? 'open' : ''}"
         role="dialog"
         aria-modal="true"
+        aria-hidden=${!this.open}
         aria-label="Jarvis Brain Vault">
         <div class="panel-header">
           <div class="header-title-group">

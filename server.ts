@@ -9,6 +9,12 @@ import fs from "fs";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import { WebSocketServer, WebSocket } from "ws";
+import {
+  getGeminiApiKey,
+  runJarvisChat,
+  synthesizeJarvisSpeech,
+  transcribeJarvisAudio,
+} from "./src/server/jarvisApi";
 
 function isAllowedWsOrigin(req: any): boolean {
   const origin = req?.headers?.origin;
@@ -30,6 +36,11 @@ function isAllowedWsOrigin(req: any): boolean {
       const hostHeader = String(req?.headers?.host || "").split(",")[0].trim().toLowerCase();
       if (hostHeader && parsed.host.toLowerCase() === hostHeader) return true;
     }
+    const allowedEnv = (process.env.ALLOWED_ORIGINS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (allowedEnv.includes(parsed.origin)) return true;
     return h === "ai.studio" || h.endsWith(".ai.studio") || h === "aistudio.google.com";
   } catch {
     return false;
@@ -167,7 +178,12 @@ async function startServer() {
   }
 
   app.get("/api/health", (_req, res) => {
-    res.json({ status: "ok", hasKey: Boolean(process.env.GEMINI_API_KEY || process.env.API_KEY) });
+    res.json({
+      status: "ok",
+      hasKey: Boolean(getGeminiApiKey()),
+      supportsLiveWs: true,
+      runtime: "node",
+    });
   });
 
   app.post("/api/generate-content", async (req, res): Promise<any> => {
@@ -442,125 +458,51 @@ async function startServer() {
     }
   });
 
-  const JARVIS_INTERACTION_TOOLS = [
-    {
-      type: "function" as const,
-      name: "remember_fact",
-      description:
-        "Save a new fact, service rule, FAQ, or client note permanently into Jarvis's brain database so Jarvis remembers it in future conversations.",
-      parameters: {
-        type: "object",
-        properties: {
-          title: {
-            type: "string",
-            description: "Short descriptive title (max 160 chars).",
-          },
-          category: {
-            type: "string",
-            enum: ["Identity", "Services", "Fees", "Contact", "Clients", "Custom"],
-            description: "Category for the memory record.",
-          },
-          content: {
-            type: "string",
-            description: "Full detail of the fact or instruction to remember.",
-          },
-        },
-        required: ["title", "category", "content"],
-      },
-    },
-    {
-      type: "function" as const,
-      name: "update_owner_info",
-      description:
-        "Update core owner or office profile fields in Jarvis's brain database (e.g. minimumFeePkr, officeHours, contactPhone, contactEmail, servicesSummary, greetingMessage, feePolicy).",
-      parameters: {
-        type: "object",
-        properties: {
-          field: {
-            type: "string",
-            enum: [
-              "assistantName",
-              "ownerName",
-              "companyName",
-              "greetingMessage",
-              "creatorStory",
-              "servicesSummary",
-              "minimumFeePkr",
-              "feePolicy",
-              "contactEmail",
-              "contactPhone",
-              "officeHours",
-              "languageStyle",
-            ],
-            description: "Profile field name to update.",
-          },
-          value: {
-            type: "string",
-            description: "New value for the field (for minimumFeePkr pass numeric string like '700').",
-          },
-        },
-        required: ["field", "value"],
-      },
-    },
-    {
-      type: "function" as const,
-      name: "forget_fact",
-      description: "Delete a previously remembered fact or note from Jarvis's database by its title or keyword.",
-      parameters: {
-        type: "object",
-        properties: {
-          titleQuery: {
-            type: "string",
-            description: "Title or keyword of the memory record to remove.",
-          },
-        },
-        required: ["titleQuery"],
-      },
-    },
-  ];
-
   app.post("/api/jarvis-chat", async (req, res): Promise<any> => {
     try {
-      const apiKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || "").trim();
-      if (!apiKey) {
-        return res.status(503).json({
-          error: "GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.",
-        });
-      }
       const { systemInstruction, input } = req.body || {};
       if (!input) {
         return res.status(400).json({ error: "Missing chat input." });
       }
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-      });
-
-      const interaction = await ai.interactions.create({
-        model: "gemini-3.5-flash-lite",
-        input,
-        system_instruction:
-          typeof systemInstruction === "string" && systemInstruction.trim()
-            ? systemInstruction
-            : "You are Jarvis, Awais Yousaf Sahib's AI assistant.",
-        tools: JARVIS_INTERACTION_TOOLS,
-        generation_config: { thinking_level: "minimal" },
-        store: false,
-      });
-
-      const functionCalls = (interaction.steps ?? []).filter(
-        (step: any) => step?.type === "function_call",
-      );
-
-      return res.json({
-        id: interaction.id,
-        outputText: interaction.output_text || "",
-        steps: interaction.steps || [],
-        functionCalls,
-      });
+      const result = await runJarvisChat({ systemInstruction, input });
+      return res.json(result);
     } catch (error: any) {
+      const status = typeof error?.statusCode === "number" ? error.statusCode : 500;
       console.error("[Backend] /api/jarvis-chat error:", error);
-      return res.status(500).json({ error: error.message || "Failed to contact Jarvis." });
+      return res.status(status).json({ error: error.message || "Failed to contact Jarvis." });
+    }
+  });
+
+  app.post("/api/jarvis-transcribe", async (req, res): Promise<any> => {
+    try {
+      const { audioBase64, mimeType } = req.body || {};
+      if (!audioBase64 || typeof audioBase64 !== "string") {
+        return res.status(400).json({ error: "Missing audio payload." });
+      }
+      const text = await transcribeJarvisAudio({
+        audioBase64,
+        mimeType: typeof mimeType === "string" ? mimeType : "audio/webm",
+      });
+      return res.json({ text });
+    } catch (error: any) {
+      const status = typeof error?.statusCode === "number" ? error.statusCode : 500;
+      console.error("[Backend] /api/jarvis-transcribe error:", error);
+      return res.status(status).json({ error: error.message || "Failed to transcribe speech." });
+    }
+  });
+
+  app.post("/api/jarvis-tts", async (req, res): Promise<any> => {
+    try {
+      const { text } = req.body || {};
+      if (!text || typeof text !== "string" || !text.trim()) {
+        return res.status(400).json({ error: "Missing text for speech synthesis." });
+      }
+      const audio = await synthesizeJarvisSpeech({ text });
+      return res.json(audio);
+    } catch (error: any) {
+      const status = typeof error?.statusCode === "number" ? error.statusCode : 500;
+      console.error("[Backend] /api/jarvis-tts error:", error);
+      return res.status(status).json({ error: error.message || "Failed to synthesize speech." });
     }
   });
 
